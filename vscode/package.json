@@ -2,7 +2,7 @@
   "name": "fsman",
   "displayName": "fsman",
   "description": "Language support and diagnostics for fsman manifests.",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "author": {
     "name": "Alex Spinu",
     "email": "spinualexandru@outlook.com"
