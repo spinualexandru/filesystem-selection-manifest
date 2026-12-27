@@ -1,9 +1,11 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     path::{Path, PathBuf},
 };
 
-use crate::{Entry, Manifest, ResolvedEntry, ResolvedEntryKind, ResolvedTree};
+use crate::{
+    Entry, Manifest, ResolvedEntry, ResolvedEntryKind, ResolvedRoot, ResolvedTree, names::path_key,
+};
 
 /// A terminal or collapsed path selected from a resolved tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +50,19 @@ pub fn output_paths(
     }
 }
 
+/// Select output paths from every root, omitting paths that were already listed.
+///
+/// Roots are resolved independently, so a path can be selected twice when the
+/// working directory is on a drive that the manifest also names.
+pub fn root_output_paths(roots: &[ResolvedRoot], short: bool) -> Vec<OutputPath> {
+    let mut seen = HashSet::new();
+    roots
+        .iter()
+        .flat_map(|root| root.output_paths(short))
+        .filter(|entry| seen.insert(path_key(&entry.path)))
+        .collect()
+}
+
 fn collect_recursive_directories(
     entries: &[Entry],
     directory: &Path,
@@ -67,14 +82,14 @@ fn collect_recursive_directories(
         .any(|entry| matches!(entry, Entry::Exclude { .. }));
     if selects_all_recursively {
         if recursive_depth.is_none() && !has_exclusions {
-            collapsed.insert(directory.to_path_buf());
+            collapsed.insert(path_key(directory));
         } else {
-            expanded.insert(directory.to_path_buf());
+            expanded.insert(path_key(directory));
         }
         return;
     }
     if selects_git_filtered_recursively {
-        git_filtered.insert(directory.to_path_buf());
+        git_filtered.insert(path_key(directory));
         return;
     }
 
@@ -148,9 +163,10 @@ fn collect_short_paths(
             .path
             .strip_prefix(root)
             .expect("resolved entries are always below the resolution root");
-        if git_filtered_directories.contains(relative) {
+        let key = path_key(relative);
+        if git_filtered_directories.contains(&key) {
             collect_terminal_short_paths(root, std::slice::from_ref(entry), paths);
-        } else if expanded_directories.contains(relative) {
+        } else if expanded_directories.contains(&key) {
             if entry.children.is_empty() {
                 paths.push(ShortPath {
                     path: relative.to_path_buf(),
@@ -159,7 +175,7 @@ fn collect_short_paths(
             } else {
                 collect_immediate_paths(root, &entry.children, paths);
             }
-        } else if entry.children.is_empty() || collapsed_directories.contains(relative) {
+        } else if entry.children.is_empty() || collapsed_directories.contains(&key) {
             paths.push(ShortPath {
                 path: relative.to_path_buf(),
                 kind: entry.kind,

@@ -49,6 +49,10 @@ The available resolution options are:
 | `depth` | `number` | Maximum traversal depth for each `**` or `***`. |
 | `short` | `boolean` | Collapse complete recursive selections. |
 | `flat` | `boolean` | Return selected paths instead of a tree. |
+| `allowDrives` | `boolean` | Resolve top-level Windows drive blocks such as `C:/ { ... }`. |
+
+With `allowDrives: true`, `resolve()` returns a `ResolvedTree[]` with one tree per
+root, unless `flat` is also set.
 
 ## Development
 

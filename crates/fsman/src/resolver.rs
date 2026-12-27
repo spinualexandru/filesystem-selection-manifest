@@ -9,7 +9,11 @@ use std::{
 
 use ignore::WalkBuilder;
 
-use crate::{Entry, Manifest};
+use crate::{
+    Entry, Manifest, OutputPath,
+    names::{on_disk_path, same_name},
+    output_paths,
+};
 
 /// The result of resolving a manifest against a directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +44,22 @@ pub enum ResolvedEntryKind {
     Other,
 }
 
+/// One root of a manifest resolved with [`resolve_manifest_roots`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedRoot {
+    /// The entries selected below this root.
+    pub tree: ResolvedTree,
+    directives: Manifest,
+    recursive_depth: Option<usize>,
+}
+
+impl ResolvedRoot {
+    /// Select output paths from this root. See [`output_paths`].
+    pub fn output_paths(&self, short: bool) -> Vec<OutputPath> {
+        output_paths(&self.tree, &self.directives, self.recursive_depth, short)
+    }
+}
+
 struct PendingEntry {
     path: PathBuf,
     kind: ResolvedEntryKind,
@@ -68,6 +88,10 @@ pub enum ResolveError {
     InvalidManifestPath {
         path: String,
     },
+    /// A drive block was used on a system without drive letters.
+    UnsupportedDrive {
+        path: String,
+    },
     ReadDirectory {
         path: PathBuf,
         source: io::Error,
@@ -85,6 +109,13 @@ pub enum ResolveError {
 impl fmt::Display for ResolveError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidManifestPath { path } if drive_root(path).is_some() => write!(
+                formatter,
+                "drive {path:?} is only allowed as a top-level block, and only when drives are enabled"
+            ),
+            Self::UnsupportedDrive { path } => {
+                write!(formatter, "drive {path:?} can only be resolved on Windows")
+            }
             Self::InvalidManifestPath { path } => write!(
                 formatter,
                 "manifest path {path:?} must be relative and must not contain `..`"
@@ -109,7 +140,7 @@ impl fmt::Display for ResolveError {
 impl Error for ResolveError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::InvalidManifestPath { .. } => None,
+            Self::InvalidManifestPath { .. } | Self::UnsupportedDrive { .. } => None,
             Self::ReadDirectory { source, .. } | Self::ReadMetadata { source, .. } => Some(source),
             Self::WalkDirectory { source, .. } => Some(source),
         }
@@ -139,6 +170,102 @@ pub fn resolve_manifest(
     })
 }
 
+/// Resolve a parsed manifest against `root` and, optionally, Windows drives.
+///
+/// With `allow_drives`, top-level blocks named after a drive root, such as
+/// `C:/` or `D:\`, are resolved against that drive. Each drive becomes its own
+/// root, in order of first appearance; blocks naming the same drive are merged.
+/// Drives that do not exist are omitted, like any other missing path. The
+/// remaining directives are resolved against `root`, which comes first and is
+/// omitted when the manifest contains only drive blocks.
+///
+/// Without `allow_drives`, the result is the single root that
+/// [`resolve_manifest`] produces.
+pub fn resolve_manifest_roots(
+    manifest: &Manifest,
+    root: impl AsRef<Path>,
+    recursive_depth: Option<usize>,
+    allow_drives: bool,
+) -> Result<Vec<ResolvedRoot>, ResolveError> {
+    let mut relative = Vec::new();
+    let mut drives: Vec<(PathBuf, Vec<&[Entry]>)> = Vec::new();
+    for directive in &manifest.entries {
+        if allow_drives
+            && let Entry::Descend { path, entries } = directive
+            && let Some(drive) = drive_root(path)
+        {
+            if !cfg!(windows) {
+                return Err(ResolveError::UnsupportedDrive { path: path.clone() });
+            }
+            match drives.iter_mut().find(|(existing, _)| *existing == drive) {
+                Some((_, blocks)) => blocks.push(entries),
+                None => drives.push((drive, vec![entries])),
+            }
+        } else {
+            relative.push(directive.clone());
+        }
+    }
+
+    let mut roots = Vec::new();
+    if drives.is_empty() || !relative.is_empty() {
+        let directives = Manifest { entries: relative };
+        roots.push(ResolvedRoot {
+            tree: resolve_manifest(&directives, root, recursive_depth)?,
+            directives,
+            recursive_depth,
+        });
+    }
+    for (drive, blocks) in drives {
+        if entry_kind_if_present(&drive)?.is_none() {
+            continue;
+        }
+        // Blocks are resolved separately so that the exclusions of one do not
+        // apply to another.
+        let mut resolved = BTreeMap::new();
+        for entries in &blocks {
+            merge_entries(
+                &mut resolved,
+                resolve_entries(&drive, entries, recursive_depth)?,
+            );
+        }
+        roots.push(ResolvedRoot {
+            tree: ResolvedTree {
+                root: drive,
+                entries: resolved
+                    .into_values()
+                    .map(PendingEntry::into_resolved)
+                    .collect(),
+            },
+            // The empty path keeps each block's directives relative to the drive.
+            directives: Manifest {
+                entries: blocks
+                    .into_iter()
+                    .map(|entries| Entry::Descend {
+                        path: String::new(),
+                        entries: entries.to_vec(),
+                    })
+                    .collect(),
+            },
+            recursive_depth,
+        });
+    }
+
+    Ok(roots)
+}
+
+/// Return the normalized root for a path that names exactly one drive.
+///
+/// A bare `C:` is not accepted: Windows resolves it against the current
+/// directory of that drive.
+fn drive_root(path: &str) -> Option<PathBuf> {
+    match path.as_bytes() {
+        [letter, b':', b'/' | b'\\'] if letter.is_ascii_alphabetic() => Some(PathBuf::from(
+            format!("{}:\\", char::from(letter.to_ascii_uppercase())),
+        )),
+        _ => None,
+    }
+}
+
 fn resolve_entries(
     directory: &Path,
     directives: &[Entry],
@@ -156,7 +283,7 @@ fn resolve_entries(
     for directive in directives {
         match directive {
             Entry::Include { path } => {
-                let relative = validate_relative_path(path)?;
+                let relative = on_disk_path(directory, &validate_relative_path(path)?);
                 if !is_excluded(&relative, &exclusions) {
                     insert_literal(&mut resolved, directory, &relative, None)?;
                 }
@@ -193,7 +320,7 @@ fn resolve_entries(
                 }
             }
             Entry::Descend { path, entries } => {
-                let relative = validate_relative_path(path)?;
+                let relative = on_disk_path(directory, &validate_relative_path(path)?);
                 if is_excluded(&relative, &exclusions) {
                     continue;
                 }
@@ -644,9 +771,14 @@ fn validate_relative_path(path: &str) -> Result<PathBuf, ResolveError> {
 }
 
 fn is_excluded(path: &Path, exclusions: &[PathBuf]) -> bool {
-    exclusions
-        .iter()
-        .any(|excluded| path == excluded || path.starts_with(excluded))
+    exclusions.iter().any(|excluded| {
+        let mut components = path.components();
+        excluded.components().all(|expected| {
+            components
+                .next()
+                .is_some_and(|actual| same_name(actual.as_os_str(), expected.as_os_str()))
+        })
+    })
 }
 
 #[cfg(test)]
@@ -721,6 +853,82 @@ mod tests {
                 .map(PathBuf::from)
                 .to_vec()
         );
+    }
+
+    #[test]
+    fn exclusions_match_case_like_the_platform() {
+        let directory = TestDirectory::new();
+        directory.create_directory(".git");
+        directory.create_file("Folder/Cache/file.txt");
+        directory.create_file("Folder/Cached.txt");
+        directory.create_file("Folder/\u{c9}t\u{e9}.txt");
+
+        for directive in ["*", "**", "***", "Cache\nCached.txt\n\u{c9}t\u{e9}.txt"] {
+            let manifest = parse_manifest(&format!(
+                "Folder {{\n{directive}\n!cache\n!\u{e9}T\u{c9}.TXT\n}}\n"
+            ))
+            .unwrap();
+            let tree = resolve_manifest(&manifest, &directory.0, None).unwrap();
+            let paths = relative_paths(&tree);
+
+            assert!(paths.contains(&PathBuf::from("Folder/Cached.txt")));
+            for name in ["Folder/Cache", "Folder/\u{c9}t\u{e9}.txt"] {
+                assert_eq!(
+                    paths.contains(&PathBuf::from(name)),
+                    !cfg!(windows),
+                    "{name} with {directive:?}"
+                );
+            }
+        }
+
+        let manifest = parse_manifest("***\n!folder/CACHE\n").unwrap();
+        let tree = resolve_manifest(&manifest, &directory.0, None).unwrap();
+        assert_eq!(
+            relative_paths(&tree).contains(&PathBuf::from("Folder/Cache/file.txt")),
+            !cfg!(windows)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn includes_use_the_on_disk_spelling() {
+        let directory = TestDirectory::new();
+        directory.create_file("Folder/Nested/File.txt");
+
+        for source in [
+            "folder/NESTED/file.TXT\n",
+            "folder {\n  nested {\n    *\n  }\n}\n***\n",
+            "FOLDER/nested\nfolder {\n  **\n}\n*\n",
+        ] {
+            let tree =
+                resolve_manifest(&parse_manifest(source).unwrap(), &directory.0, None).unwrap();
+            let names = relative_paths(&tree)
+                .iter()
+                .map(|path| path.to_str().unwrap().replace('\\', "/"))
+                .collect::<Vec<_>>();
+
+            assert_eq!(
+                names,
+                ["Folder", "Folder/Nested", "Folder/Nested/File.txt"],
+                "{source:?}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn short_output_ignores_the_case_of_manifest_paths() {
+        let directory = TestDirectory::new();
+        directory.create_file("Folder/Nested/one/file.txt");
+        let manifest = parse_manifest("folder {\n  nested {\n    ***\n  }\n}\n").unwrap();
+
+        for (depth, expected) in [(None, "Folder/Nested"), (Some(2), "Folder/Nested/one")] {
+            let tree = resolve_manifest(&manifest, &directory.0, depth).unwrap();
+            let paths = output_paths(&tree, &manifest, depth, true);
+
+            assert_eq!(paths.len(), 1);
+            assert_eq!(paths[0].path, directory.0.join(expected));
+        }
     }
 
     #[test]
@@ -921,6 +1129,122 @@ mod tests {
         assert_eq!(link.kind, ResolvedEntryKind::Symlink);
         assert!(link.children.is_empty());
         assert!(!relative_paths(&tree).contains(&PathBuf::from("link/nested.txt")));
+    }
+
+    /// Split a temporary directory into its drive and a `/`-separated path.
+    #[cfg(windows)]
+    fn split_drive(path: &Path) -> (String, String) {
+        let path = path.to_str().unwrap().replace('\\', "/");
+        (path[..3].to_owned(), path[3..].to_owned())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolves_drive_blocks_as_separate_roots() {
+        let directory = TestDirectory::new();
+        directory.create_file("local.txt");
+        directory.create_file("folder/keep.txt");
+        directory.create_file("folder/skip.txt");
+        let (drive, path) = split_drive(&directory.0);
+        let manifest = parse_manifest(&format!(
+            "{drive} {{\n  {path}/folder {{\n    *\n    !skip.txt\n  }}\n}}\nlocal.txt\n"
+        ))
+        .unwrap();
+
+        let roots = resolve_manifest_roots(&manifest, &directory.0, None, true).unwrap();
+
+        assert_eq!(roots.len(), 2);
+        assert_eq!(roots[0].tree.root, directory.0);
+        assert_eq!(roots[1].tree.root, PathBuf::from(&drive));
+        assert_eq!(
+            crate::root_output_paths(&roots, false)
+                .into_iter()
+                .map(|entry| entry.path)
+                .collect::<Vec<_>>(),
+            [
+                directory.0.join("local.txt"),
+                directory.0.join("folder").join("keep.txt")
+            ]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn merges_blocks_for_one_drive_without_sharing_exclusions() {
+        let directory = TestDirectory::new();
+        directory.create_file("one.txt");
+        directory.create_file("two.txt");
+        let (drive, path) = split_drive(&directory.0);
+        let top = path.split('/').next().unwrap();
+        let lowercase = drive.to_lowercase().replace('/', "\\");
+        let manifest = parse_manifest(&format!(
+            "{drive} {{\n  {path}/one.txt\n}}\n{lowercase} {{\n  {path}/two.txt\n  !{top}/missing\n  !{path}/one.txt\n}}\n"
+        ))
+        .unwrap();
+
+        let roots = resolve_manifest_roots(&manifest, &directory.0, None, true).unwrap();
+
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].output_paths(true).len(), 2);
+        assert_eq!(roots[0].output_paths(false).len(), 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn short_output_collapses_recursive_selections_on_a_drive() {
+        let directory = TestDirectory::new();
+        directory.create_file("folder/nested/file.txt");
+        let (drive, path) = split_drive(&directory.0);
+        let manifest = parse_manifest(&format!(
+            "{drive} {{\n  {path}/folder {{\n    ***\n  }}\n}}\n"
+        ))
+        .unwrap();
+
+        let roots = resolve_manifest_roots(&manifest, &directory.0, None, true).unwrap();
+        let paths = roots[0].output_paths(true);
+
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].path, directory.0.join("folder"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_drives_unless_enabled_at_the_top_level() {
+        for (source, allow_drives) in [
+            ("C:/ {\n  *\n}\n", false),
+            ("C: {\n  *\n}\n", true),
+            ("C:/\n", true),
+            ("C:/Windows {\n  *\n}\n", true),
+            ("!C:/\n", true),
+        ] {
+            let manifest = parse_manifest(source).unwrap();
+            assert!(
+                matches!(
+                    resolve_manifest_roots(&manifest, ".", None, allow_drives),
+                    Err(ResolveError::InvalidManifestPath { .. })
+                ),
+                "{source:?} should be rejected"
+            );
+        }
+
+        let directory = TestDirectory::new();
+        directory.create_directory("folder");
+        let manifest = parse_manifest("folder {\n  C:/ {\n    *\n  }\n}\n").unwrap();
+        assert!(matches!(
+            resolve_manifest_roots(&manifest, &directory.0, None, true),
+            Err(ResolveError::InvalidManifestPath { .. })
+        ));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn drive_blocks_are_unsupported_without_drive_letters() {
+        let manifest = parse_manifest("C:/ {\n  *\n}\n").unwrap();
+
+        assert!(matches!(
+            resolve_manifest_roots(&manifest, ".", None, true),
+            Err(ResolveError::UnsupportedDrive { .. })
+        ));
     }
 
     #[test]
