@@ -36,10 +36,20 @@ export interface ResolveOptions {
   readonly short?: boolean;
   /** Return a path array instead of a tree. */
   readonly flat?: boolean;
+  /**
+   * Resolve top-level blocks such as `C:/ { ... }` against Windows drives.
+   * Unless `flat` is set, the result is then an array with one tree per root.
+   */
+  readonly allowDrives?: boolean;
 }
 
 export interface FlatResolveOptions extends ResolveOptions {
   readonly flat: true;
+}
+
+export interface DriveResolveOptions extends ResolveOptions {
+  readonly allowDrives: true;
+  readonly flat?: false;
 }
 
 interface NativeBinding {
@@ -50,6 +60,7 @@ interface NativeBinding {
     depth: number | null,
     short: boolean,
     flat: boolean,
+    allowDrives: boolean,
   ): Promise<string>;
 }
 
@@ -94,12 +105,16 @@ export class FSMan {
   ): Promise<string[]>;
   static async resolve(
     config: FSManConfig,
-    options?: ResolveOptions & { readonly flat?: false },
+    options: DriveResolveOptions,
+  ): Promise<ResolvedTree[]>;
+  static async resolve(
+    config: FSManConfig,
+    options?: ResolveOptions & { readonly flat?: false; readonly allowDrives?: false },
   ): Promise<ResolvedTree>;
   static async resolve(
     config: FSManConfig,
     options: ResolveOptions = {},
-  ): Promise<ResolvedTree | string[]> {
+  ): Promise<ResolvedTree | ResolvedTree[] | string[]> {
     validateDepth(options.depth);
 
     try {
@@ -109,8 +124,9 @@ export class FSMan {
         options.depth ?? null,
         options.short ?? false,
         options.flat ?? false,
+        options.allowDrives ?? false,
       );
-      return JSON.parse(result) as ResolvedTree | string[];
+      return JSON.parse(result) as ResolvedTree | ResolvedTree[] | string[];
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : String(cause);
       throw new FSManError(message, { cause });

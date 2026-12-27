@@ -50,13 +50,53 @@ Each directive occupies its own line:
 | `*` | Select every immediate child of the current directory. |
 | `**` | Select recursively, respecting `.gitignore` files and global Git ignores inside repositories. |
 | `***` | Select recursively without applying Git ignore rules. |
-| `!path` | Exclude a path and everything below it. |
+| `!path` | Exclude a path and everything below it, ignoring case on Windows. |
 
 Paths are relative to the current block. Absolute paths and parent traversal
-with `..` are rejected during resolution. Missing literal paths are ignored,
+with `..` are rejected during resolution, except for [drive blocks](#windows-drives). Missing literal paths are ignored,
 and symbolic links are selected without being followed. Git-aware recursion
 also skips repository `.git` metadata. Both recursive forms honor
 `--depth <LEVELS>`.
+
+### Windows drives
+
+On Windows, one manifest can select from several drives by using drive roots as
+top-level blocks:
+
+```fsman
+C:/ {
+  Users/me/.config {
+    **
+    !cache
+  }
+}
+
+D:/ {
+  Work {
+    **
+  }
+}
+
+notes.txt
+```
+
+```sh
+fsman-cli resolve drives.fsman --allow-drives
+```
+
+Drive blocks reach outside the working directory, so they are rejected unless
+`--allow-drives` is passed. Write the drive as `C:/` or `C:\`; a bare `C:`, a
+longer path such as `C:/Users { ... }`, and drives inside other blocks are
+errors. Drives that do not exist are skipped. Other directives, such as
+`notes.txt` above, still resolve against the working directory.
+
+Each drive is resolved as a separate root. The tree output prints one tree per
+root, and `--json` prints an array of trees whenever `--allow-drives` is set.
+`--flat` prints a single list.
+
+Resolution stops at the first directory that cannot be read. When recursing from
+the top of a drive, exclude protected directories such as
+`!System Volume Information`.
 
 See [`examples/basic.fsman`](examples/basic.fsman) for a larger example.
 
@@ -83,6 +123,7 @@ cargo run -p fsman-cli -- resolve examples/basic.fsman --cwd "$HOME"
 The resolver also supports `--depth <LEVELS>` for bounded recursion,
 `--short` for collapsed paths, `--json` for structured output, and `--flat`
 for a path list. Flags can be combined, including `--json --flat`.
+`--allow-drives` enables [drive blocks](#windows-drives) on Windows.
 
 To install the published binaries from crates.io:
 

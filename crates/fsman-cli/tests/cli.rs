@@ -35,6 +35,11 @@ impl Drop for TestDirectory {
     }
 }
 
+/// Write an expected `/`-separated path with the platform's separator.
+fn native(path: &str) -> String {
+    path.replace('/', std::path::MAIN_SEPARATOR_STR)
+}
+
 fn fsman_cli() -> Command {
     Command::new(env!("CARGO_BIN_EXE_fsman-cli"))
 }
@@ -148,7 +153,7 @@ fn short_output_collapses_a_complete_recursive_selection() {
     assert!(output.status.success());
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
-        format!("{}/\n└── .config/hypr/\n", directory.0.display())
+        native(&format!("{}/\n└── .config/hypr/\n", directory.0.display()))
     );
 }
 
@@ -175,10 +180,10 @@ fn short_output_lists_immediate_paths_when_recursion_has_an_exclusion() {
     assert!(output.status.success());
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
-        format!(
+        native(&format!(
             "{}/\n├── .config/hypr/hyprland.conf\n└── .config/hypr/nested/\n",
             directory.0.display()
-        )
+        ))
     );
 }
 
@@ -205,7 +210,10 @@ fn short_output_keeps_a_depth_limited_selection_expanded() {
     assert!(output.status.success());
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
-        format!("{}/\n└── .config/hypr/one/\n", directory.0.display())
+        native(&format!(
+            "{}/\n└── .config/hypr/one/\n",
+            directory.0.display()
+        ))
     );
 }
 
@@ -231,11 +239,11 @@ fn flat_output_prints_compact_absolute_paths_without_tree_glyphs() {
     assert!(output.status.success());
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
-        format!(
+        native(&format!(
             "{}/.config/hypr/hyprland.conf\n{}/.config/hypr/nested/\n",
             directory.0.display(),
             directory.0.display()
-        )
+        ))
     );
 }
 
@@ -260,7 +268,7 @@ fn json_output_preserves_the_resolved_hierarchy() {
         value["children"][0]["children"][0]["children"][0]["path"],
         directory
             .0
-            .join("folder/nested/file.txt")
+            .join(native("folder/nested/file.txt"))
             .to_string_lossy()
             .as_ref()
     );
@@ -292,8 +300,8 @@ fn json_flat_output_is_an_array_of_compact_paths() {
     assert_eq!(
         paths,
         vec![
-            directory.0.join("folder/keep.txt").display().to_string(),
-            format!("{}/", directory.0.join("folder/nested").display()),
+            native(&format!("{}/folder/keep.txt", directory.0.display())),
+            native(&format!("{}/folder/nested/", directory.0.display())),
         ]
     );
 }
@@ -317,6 +325,7 @@ fn git_aware_recursion_respects_local_and_global_git_ignores() {
         .args(["resolve", manifest.to_str().unwrap(), "--flat", "--cwd"])
         .arg(&workspace)
         .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("GIT_CONFIG_GLOBAL")
         .output()
@@ -328,5 +337,44 @@ fn git_aware_recursion_respects_local_and_global_git_ignores() {
     assert!(stdout.contains(".gitignore"));
     assert!(!stdout.contains("local.txt"));
     assert!(!stdout.contains("global.txt"));
-    assert!(!stdout.contains("/.git/"));
+    assert!(!stdout.contains(&native("/.git/")));
+}
+
+#[cfg(windows)]
+#[test]
+fn drive_blocks_require_the_allow_drives_flag() {
+    let directory = TestDirectory::new();
+    directory.create_file("keep.txt");
+    let path = directory.0.to_str().unwrap();
+    let (drive, below_drive) = path.split_at(3);
+    let manifest = directory.0.join("selection.fsman");
+    fs::write(
+        &manifest,
+        format!("{drive} {{\n  {below_drive} {{\n    keep.txt\n  }}\n}}\n"),
+    )
+    .unwrap();
+    let resolve = |flags: &[&str]| {
+        fsman_cli()
+            .args(["resolve", manifest.to_str().unwrap()])
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+
+    let rejected = resolve(&[]);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("when drives are enabled"));
+
+    let flat = resolve(&["--allow-drives", "--flat"]);
+    assert!(flat.status.success());
+    assert_eq!(
+        String::from_utf8(flat.stdout).unwrap(),
+        format!("{}\n", directory.0.join("keep.txt").display())
+    );
+
+    let json = resolve(&["--allow-drives", "--json"]);
+    assert!(json.status.success());
+    let roots: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(roots.as_array().unwrap().len(), 1);
+    assert_eq!(roots[0]["path"], drive);
 }

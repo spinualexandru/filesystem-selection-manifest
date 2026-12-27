@@ -30,25 +30,29 @@ fn run() -> Result<(), CliError> {
             short,
             json,
             flat,
+            allow_drives,
         } => {
             ensure_directory(&cwd)?;
             let manifest = read_manifest(&manifest_path)?;
-            let tree = fsman::resolve_manifest(&manifest, &cwd, depth).map_err(|source| {
-                CliError::Resolve {
+            let roots = fsman::resolve_manifest_roots(&manifest, &cwd, depth, allow_drives)
+                .map_err(|source| CliError::Resolve {
                     cwd: cwd.clone(),
-                    source,
-                }
-            })?;
+                    source: Box::new(source),
+                })?;
             if json && flat {
-                print_flat_json(&tree, &manifest, depth, true);
+                print_flat_json(&roots, true);
             } else if json {
-                print_json(&tree, &manifest, depth, short);
+                print_json(&roots, short, allow_drives);
             } else if flat {
-                print_flat(&tree, &manifest, depth, true);
-            } else if short {
-                print_short_tree(&tree, &manifest, depth);
+                print_flat(&roots, true);
             } else {
-                print_tree(&tree);
+                for root in &roots {
+                    if short {
+                        print_short_tree(root);
+                    } else {
+                        print_tree(&root.tree);
+                    }
+                }
             }
         }
     }
@@ -67,6 +71,7 @@ enum Command {
         short: bool,
         json: bool,
         flat: bool,
+        allow_drives: bool,
     },
 }
 
@@ -103,6 +108,7 @@ fn parse_resolve_arguments(
     let mut short = false;
     let mut json = false;
     let mut flat = false;
+    let mut allow_drives = false;
 
     while let Some(argument) = arguments.next() {
         if argument == OsStr::new("--cwd") && cwd.is_none() {
@@ -122,6 +128,8 @@ fn parse_resolve_arguments(
             json = true;
         } else if argument == OsStr::new("--flat") && !flat {
             flat = true;
+        } else if argument == OsStr::new("--allow-drives") && !allow_drives {
+            allow_drives = true;
         } else {
             return Err(CliError::Usage);
         }
@@ -138,6 +146,7 @@ fn parse_resolve_arguments(
         short,
         json,
         flat,
+        allow_drives,
     })
 }
 
@@ -175,13 +184,11 @@ fn print_tree(tree: &fsman::ResolvedTree) {
     print_entries(&tree.entries, "");
 }
 
-fn print_short_tree(
-    tree: &fsman::ResolvedTree,
-    manifest: &fsman::Manifest,
-    recursive_depth: Option<usize>,
-) {
+fn print_short_tree(root: &fsman::ResolvedRoot) {
+    let tree = &root.tree;
     print_short_root(&tree.root);
-    let paths = fsman::output_paths(tree, manifest, recursive_depth, true)
+    let paths = root
+        .output_paths(true)
         .into_iter()
         .filter(|entry| entry.path != tree.root)
         .collect::<Vec<_>>();
@@ -213,24 +220,14 @@ fn print_short_root(root: &Path) {
     }
 }
 
-fn print_flat(
-    tree: &fsman::ResolvedTree,
-    manifest: &fsman::Manifest,
-    recursive_depth: Option<usize>,
-    short: bool,
-) {
-    for entry in fsman::output_paths(tree, manifest, recursive_depth, short) {
+fn print_flat(roots: &[fsman::ResolvedRoot], short: bool) {
+    for entry in fsman::root_output_paths(roots, short) {
         println!("{}", formatted_output_path(&entry));
     }
 }
 
-fn print_flat_json(
-    tree: &fsman::ResolvedTree,
-    manifest: &fsman::Manifest,
-    recursive_depth: Option<usize>,
-    short: bool,
-) {
-    let paths = fsman::output_paths(tree, manifest, recursive_depth, short)
+fn print_flat_json(roots: &[fsman::ResolvedRoot], short: bool) {
+    let paths = fsman::root_output_paths(roots, short)
         .iter()
         .map(formatted_output_path)
         .collect::<Vec<_>>();
@@ -250,38 +247,44 @@ fn formatted_output_path(entry: &fsman::OutputPath) -> String {
     path
 }
 
-fn print_json(
-    tree: &fsman::ResolvedTree,
-    manifest: &fsman::Manifest,
-    recursive_depth: Option<usize>,
-    short: bool,
-) {
-    let value = if short {
-        let paths = fsman::output_paths(tree, manifest, recursive_depth, true);
-        serde_json::json!({
-            "path": tree.root.to_string_lossy(),
-            "type": "directory",
-            "children": paths
-                .iter()
-                .filter(|entry| entry.path != tree.root)
-                .map(|entry| serde_json::json!({
-                    "path": entry.path.to_string_lossy(),
-                    "type": kind_name(entry.kind),
-                    "children": [],
-                }))
-                .collect::<Vec<_>>(),
-        })
+/// Print one tree or, when drives are allowed, an array with a tree per root.
+fn print_json(roots: &[fsman::ResolvedRoot], short: bool, allow_drives: bool) {
+    let mut trees = roots.iter().map(|root| root_json(root, short));
+    let value = if allow_drives {
+        trees.collect()
     } else {
-        serde_json::json!({
-            "path": tree.root.to_string_lossy(),
-            "type": "directory",
-            "children": tree.entries.iter().map(entry_json).collect::<Vec<_>>(),
-        })
+        trees
+            .next()
+            .expect("resolution without drives always produces one root")
     };
     println!(
         "{}",
         serde_json::to_string_pretty(&value).expect("resolved trees always serialize")
     );
+}
+
+fn root_json(root: &fsman::ResolvedRoot, short: bool) -> serde_json::Value {
+    let tree = &root.tree;
+    let children = if short {
+        root.output_paths(true)
+            .iter()
+            .filter(|entry| entry.path != tree.root)
+            .map(|entry| {
+                serde_json::json!({
+                    "path": entry.path.to_string_lossy(),
+                    "type": kind_name(entry.kind),
+                    "children": [],
+                })
+            })
+            .collect::<Vec<_>>()
+    } else {
+        tree.entries.iter().map(entry_json).collect()
+    };
+    serde_json::json!({
+        "path": tree.root.to_string_lossy(),
+        "type": "directory",
+        "children": children,
+    })
 }
 
 fn entry_json(entry: &fsman::ResolvedEntry) -> serde_json::Value {
@@ -342,7 +345,7 @@ enum CliError {
     },
     Resolve {
         cwd: PathBuf,
-        source: fsman::ResolveError,
+        source: Box<fsman::ResolveError>,
     },
 }
 
@@ -351,7 +354,7 @@ impl fmt::Display for CliError {
         match self {
             Self::Usage => write!(
                 formatter,
-                "usage: fsman-cli <FILE>\n       fsman-cli validate <FILE>\n       fsman-cli resolve <FILE> [--cwd <DIRECTORY>] [--depth <LEVELS>] [--short] [--json] [--flat]"
+                "usage: fsman-cli <FILE>\n       fsman-cli validate <FILE>\n       fsman-cli resolve <FILE> [--cwd <DIRECTORY>] [--depth <LEVELS>] [--short] [--json] [--flat] [--allow-drives]"
             ),
             Self::InvalidDepth { value } => write!(
                 formatter,

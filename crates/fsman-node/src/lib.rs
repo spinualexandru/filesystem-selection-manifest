@@ -12,6 +12,7 @@ fn resolve(
     recursive_depth: Option<f64>,
     short: bool,
     flat: bool,
+    allow_drives: bool,
 ) -> Result<String, String> {
     let recursive_depth = match recursive_depth {
         Some(depth)
@@ -26,17 +27,31 @@ fn resolve(
         None => None,
     };
     let manifest = fsman::parse_manifest(&source).map_err(|error| error.to_string())?;
-    let tree = fsman::resolve_manifest(&manifest, &root, recursive_depth)
+    let roots = fsman::resolve_manifest_roots(&manifest, &root, recursive_depth, allow_drives)
         .map_err(|error| error.to_string())?;
     let value = if flat {
-        Value::Array(
-            fsman::output_paths(&tree, &manifest, recursive_depth, short)
-                .iter()
-                .map(|entry| Value::String(formatted_output_path(entry)))
-                .collect(),
-        )
-    } else if short {
-        let children = fsman::output_paths(&tree, &manifest, recursive_depth, true)
+        fsman::root_output_paths(&roots, short)
+            .iter()
+            .map(formatted_output_path)
+            .collect()
+    } else {
+        let mut trees = roots.iter().map(|root| root_json(root, short));
+        if allow_drives {
+            trees.collect()
+        } else {
+            trees
+                .next()
+                .expect("resolution without drives always produces one root")
+        }
+    };
+
+    serde_json::to_string(&value).map_err(|error| error.to_string())
+}
+
+fn root_json(root: &fsman::ResolvedRoot, short: bool) -> Value {
+    let tree = &root.tree;
+    let children = if short {
+        root.output_paths(true)
             .iter()
             .filter(|entry| entry.path != tree.root)
             .map(|entry| {
@@ -46,21 +61,15 @@ fn resolve(
                     "children": [],
                 })
             })
-            .collect::<Vec<_>>();
-        json!({
-            "path": tree.root.to_string_lossy(),
-            "type": "directory",
-            "children": children,
-        })
+            .collect::<Vec<_>>()
     } else {
-        json!({
-            "path": tree.root.to_string_lossy(),
-            "type": "directory",
-            "children": tree.entries.iter().map(entry_json).collect::<Vec<_>>(),
-        })
+        tree.entries.iter().map(entry_json).collect()
     };
-
-    serde_json::to_string(&value).map_err(|error| error.to_string())
+    json!({
+        "path": tree.root.to_string_lossy(),
+        "type": "directory",
+        "children": children,
+    })
 }
 
 fn formatted_output_path(entry: &fsman::OutputPath) -> String {
