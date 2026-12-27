@@ -358,8 +358,7 @@ impl fmt::Display for CliError {
             ),
             Self::InvalidDepth { value } => write!(
                 formatter,
-                "invalid depth {:?}: expected a non-negative integer",
-                value
+                "invalid depth {value:?}: expected a non-negative integer"
             ),
             Self::CurrentDirectory(source) => {
                 write!(
