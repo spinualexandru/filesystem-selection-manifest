@@ -109,6 +109,39 @@ jobs:
         working-directory: node
         run: npm pack --dry-run
 
+  test-windows:
+    name: Test on Windows
+    needs: validate
+    runs-on: windows-2022
+    steps:
+      - name: Check out the release tag
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.validate.outputs.sha }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+
+      - name: Set up Rust
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --no-self-update
+          rustup default "$RUST_VERSION"
+
+      - name: Test Rust workspace
+        run: cargo test --workspace
+
+      - name: Install npm dependencies
+        working-directory: node
+        run: npm install
+
+      - name: Test npm package
+        working-directory: node
+        run: npm test
+
   build-native:
     name: Build ${{ matrix.platform }}
     if: ${{ inputs.publish_npm }}
@@ -182,7 +215,9 @@ jobs:
   publish-cargo:
     name: Publish Rust crates
     if: ${{ inputs.publish_cargo }}
-    needs: validate
+    needs:
+      - validate
+      - test-windows
     runs-on: ubuntu-24.04
     environment: release
     permissions:
@@ -249,6 +284,7 @@ jobs:
     if: ${{ inputs.publish_npm }}
     needs:
       - validate
+      - test-windows
       - build-native
     runs-on: ubuntu-24.04
     environment: release
